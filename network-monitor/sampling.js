@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { basename } from 'node:path'
 import { promisify } from 'node:util'
 
 export const SAMPLE_PERIOD_MS = 1_000
@@ -59,16 +60,18 @@ export function parseNettop(csv) {
   return processes
 }
 
-export function parseProcessStarts(output) {
-  const starts = new Map()
+export function parseProcessMetadata(output) {
+  const metadata = new Map()
   for (const line of output.split('\n')) {
-    const match = /^\s*(\d+)\s+(.+?)\s*$/.exec(line)
+    const match = /^\s*(\d+)\s+([A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4})(?: +([^\r\n]*))?$/.exec(line)
     if (!match) continue
 
     const startedAt = Date.parse(match[2] + ' UTC')
-    if (Number.isFinite(startedAt)) starts.set(Number(match[1]), startedAt)
+    if (!Number.isFinite(startedAt)) continue
+    const executablePath = match[3]?.startsWith('/') ? match[3] : null
+    metadata.set(Number(match[1]), { startedAt, executablePath })
   }
-  return starts
+  return metadata
 }
 
 export async function collectSnapshot() {
@@ -80,12 +83,26 @@ export async function collectSnapshot() {
   const monotonic = performance.now()
   const wallTime = Date.now()
   const processes = parseNettop(stdout)
-  const { stdout: psOutput } = await run('/bin/ps', ['-axo', 'pid=,lstart='], nativeOptions)
-  const starts = parseProcessStarts(psOutput)
+  if (processes.size > 0) {
+    // Fetch identity and the optional full executable name in the same ps invocation.
+    const selection = processes.size <= 5_000 ? ['-p', [...processes.keys()].join(',')] : ['-ax']
+    let metadata
+    try {
+      const { stdout: psOutput } = await run('/bin/ps', [
+        '-ww', ...selection, '-o', 'pid=,lstart=,comm=',
+      ], { ...nativeOptions, env: { ...nativeOptions.env, LC_ALL: 'en_US.UTF-8' } })
+      metadata = parseProcessMetadata(psOutput)
+    } catch (error) {
+      if (error.code !== 1 || error.stdout?.trim() || error.stderr?.trim()) throw error
+      metadata = new Map() // All selected processes may have exited.
+    }
 
-  for (const [pid, row] of processes) {
-    const startedAt = starts.get(pid)
-    row.startedAt = startedAt <= wallTime ? startedAt : null
+    for (const [pid, row] of processes) {
+      const info = metadata.get(pid)
+      const valid = info && info.startedAt <= wallTime
+      row.startedAt = valid ? info.startedAt : null
+      row.executablePath = valid ? info.executablePath : null
+    }
   }
   return { monotonic, wallTime, processes }
 }
@@ -102,9 +119,10 @@ export function measureSample(previous, current) {
   const processes = []
 
   for (const row of current.processes.values()) {
-    const { pid, processName, startedAt } = row
+    const { pid, processName, startedAt, executablePath } = row
     const process = {
-      pid, processName, downloadBytes: null, uploadBytes: null,
+      pid, processName: executablePath ? basename(executablePath) : processName,
+      downloadBytes: null, uploadBytes: null,
       downloadBytesPerSecond: null, uploadBytesPerSecond: null,
     }
     processes.push(process)
@@ -130,37 +148,8 @@ export function measureSample(previous, current) {
     process.downloadBytesPerSecond = process.downloadBytes * 1_000 / intervalMs
     process.uploadBytesPerSecond = process.uploadBytes * 1_000 / intervalMs
   }
-  return { timestamp, intervalStart, intervalMs, processes }
-}
-
-export class SampleRing {
-  #frames = Array(60)
-  #next = 0
-  #length = 0
-
-  push(frame, monotonic) {
-    const wallTime = Date.parse(frame.timestamp)
-    this.#frames[this.#next] = { frame, monotonic, wallTime }
-    this.#next = (this.#next + 1) % this.#frames.length
-    this.#length = Math.min(this.#length + 1, this.#frames.length)
-
-    while (this.#length > 0) {
-      const oldest = (this.#next - this.#length + this.#frames.length) % this.#frames.length
-      const previous = this.#frames[oldest]
-      if (monotonic - previous.monotonic < 60_000 && wallTime - previous.wallTime < 60_000) break
-      this.#frames[oldest] = undefined
-      this.#length--
-    }
-  }
-
-  get latest() {
-    if (!this.#length) return null
-    return this.#frames[(this.#next + this.#frames.length - 1) % this.#frames.length].frame
-  }
-
-  get length() {
-    return this.#length
-  }
+  const gap = previous && !hasInterval ? { intervalMs: elapsed, wallIntervalMs: wallElapsed } : null
+  return { timestamp, intervalStart, intervalMs, gap, processes }
 }
 
 export function hasActivity(process) {

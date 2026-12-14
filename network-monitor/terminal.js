@@ -1,20 +1,23 @@
 import { hasActivity } from './sampling.js'
 
 const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' })
-const units = ['B/s', 'KB/s', 'MB/s', 'GB/s', 'TB/s', 'PB/s']
+const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
 const numberFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 1, useGrouping: false })
 const timeFormat = new Intl.DateTimeFormat('en', {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 })
 
-export function formatRate(rate) {
-  if (rate == null) return '—'
+export function formatBytes(bytes) {
   let unit = 0
-  while (rate >= 1_000 && unit < units.length - 1) {
-    rate /= 1_000
+  while (bytes >= 1_000 && unit < units.length - 1) {
+    bytes /= 1_000
     unit++
   }
-  return `${numberFormat.format(rate)} ${units[unit]}`
+  return `${numberFormat.format(bytes)} ${units[unit]}`
+}
+
+export function formatRate(rate) {
+  return rate == null ? '—' : formatBytes(rate) + '/s'
 }
 
 function graphemeWidth(grapheme) {

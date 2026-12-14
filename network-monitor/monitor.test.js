@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
+import { gunzipSync } from 'node:zlib'
 
-import { LogStore, parseQueryTime } from './logs.js'
-import { hasActivity, measureSample, parseNettop, parseProcessStarts, SampleRing, TrafficEvents } from './sampling.js'
+import { csvRow, csvRows } from './csv.js'
+import { columns, LogStore } from './logs.js'
+import { exportRows, parseQueryTime, queryRange, summarize, summaryTable } from './query.js'
+import { hasActivity, measureSample, parseNettop, parseProcessMetadata, TrafficEvents } from './sampling.js'
 import { fitText, formatRate, renderTerminal } from './terminal.js'
 
 test('parses macOS nettop headers, Unicode, dotted and comma-containing names, and exact counters', () => {
@@ -30,9 +34,17 @@ test('parses macOS nettop headers, Unicode, dotted and comma-containing names, a
   assert.throws(() => parseNettop('unexpected header\n'), /nettop CSV header/)
 })
 
-test('reads native ps start times as UTC regardless of the display time zone', () => {
-  const result = parseProcessStarts('  100 Sun Dec 13 11:59:02 2026   \ninvalid\n')
-  assert.deepEqual([...result], [[100, Date.parse('2026-12-13T11:59:02Z')]])
+test('reads native ps start times and wide executable paths, with a fallback for bare names', () => {
+  const result = parseProcessMetadata([
+    '  100 Sun Dec 13 11:59:02 2026     /Applications/下載 工具.app/Contents/MacOS/Download Helper',
+    '  101 Mon Dec  7 06:01:02 2026     node',
+    'invalid',
+  ].join('\n'))
+  assert.deepEqual([...result], [
+    [100, { startedAt: Date.parse('2026-12-13T11:59:02Z'),
+      executablePath: '/Applications/下載 工具.app/Contents/MacOS/Download Helper' }],
+    [101, { startedAt: Date.parse('2026-12-07T06:01:02Z'), executablePath: null }],
+  ])
 })
 
 const origin = Date.parse('2026-12-13T08:00:00Z')
@@ -86,15 +98,14 @@ test('does not assign rates across sleep or clock jumps and resumes after a new 
   }
 })
 
-test('holds at most 60 frames, expiring older frames even after a sampling gap', () => {
-  const ring = new SampleRing()
-  const frame = (tag, offset) => ({ tag, timestamp: new Date(origin + offset).toISOString() })
-  for (let i = 0; i < 80; i++) ring.push(frame(i, i * 1_000), i * 1_000)
-  assert.equal(ring.length, 60)
-  assert.deepEqual(ring.latest, frame(79, 79_000))
-  ring.push(frame(80, 150_000), 80_000)
-  assert.equal(ring.length, 1)
-  assert.deepEqual(ring.latest, frame(80, 150_000))
+test('uses an executable basename for display without changing the counter identity', () => {
+  const first = snapshot(0, [row(11, 100, 50)])
+  const next = snapshot(1_000, [
+    { ...row(11, 200, 55), executablePath: '/tmp/A longer name with spaces' },
+  ])
+  const [measured] = measureSample(first, next).processes
+  assert.equal(measured.processName, 'A longer name with spaces')
+  assert.equal(measured.downloadBytes, 100)
 })
 
 test('merges consecutive high samples, retains completed events, and closes open events on exit', () => {
@@ -143,28 +154,144 @@ test('keeps Unicode graphemes intact, strips terminal control characters, and us
   assert.match(renderTerminal(common), /Recent high-traffic events/)
 })
 
-test('logs by local date, prunes 30 days, and queries sample times and overlapping events', async () => {
+test('round-trips CSV commas, quotes, line endings and Unicode across UTF-8 chunks', async () => {
+  const values = ['2026-12-14T00:00:00.000Z', '工具, "名字"\r\nsecond\nthird\rlast🙂', '', '25']
+  const csv = csvRow(values) + csvRow(['trailing', 'row'])
+  const bytes = Buffer.from(csv)
+  const fragments = Array.from(bytes, (_, index) => bytes.subarray(index, index + 1))
+  const source = Readable.from(fragments).setEncoding('utf8')
+  assert.deepEqual(await Array.fromAsync(csvRows(source)), [values, ['trailing', 'row']])
+  const partial = Readable.from([csv + 'last,"incomplete\n']).setEncoding('utf8')
+  assert.deepEqual(await Array.fromAsync(csvRows(partial)), [values, ['trailing', 'row']])
+})
+
+const date = (day, hour = 12) => new Date(2026, 11, day, hour)
+const sample = (timestamp, processName = '下載, "工具"\nhelper', downloadBytes = 2_000) => ({
+  timestamp, intervalMs: 1_000, pid: 16, processName, downloadBytes, uploadBytes: 11,
+})
+const event = (startTime, endTime) => ({
+  startTime, endTime, pid: 16, processName: '下載, "工具"', sampleCount: 3,
+  thresholdBytesPerSecond: 8, peakDownloadBytesPerSecond: 30, peakUploadBytesPerSecond: 14,
+  downloadBytes: 2_000, uploadBytes: 11,
+})
+
+test('writes all three CSV schemas, archives past files, and preserves legacy JSONL with retention', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'network-monitor-test-'))
+  const read = name => readFile(join(directory, name))
   try {
-    const store = new LogStore(directory)
-    await writeFile(join(directory, '2026-11-13.jsonl'), '')
-    await writeFile(join(directory, '2026-11-14.jsonl'), '')
-    await writeFile(join(directory, 'keep.txt'), '')
-    await store.prune(new Date(2026, 11, 13, 12))
-    assert.deepEqual((await readdir(directory)).sort(), ['2026-11-14.jsonl', 'keep.txt'])
-    const end = new Date(2026, 11, 13, 12).toISOString()
-    const start = new Date(2026, 11, 12, 23, 59, 59).toISOString()
-    const sample = { type: 'sample', timestamp: end, intervalMs: 1_000, processes: [] }
-    const event = { type: 'event', startTime: start, endTime: end }
-    const longEvent = { ...event, endTime: new Date(2026, 11, 17, 12).toISOString() }
-    await store.append([sample, event, longEvent])
-    await appendFile(join(directory, '2026-12-13.jsonl'), '{"incomplete":')
-    const cutoff = parseQueryTime('2026-12-13 00:00:00')
-    assert.deepEqual(await Array.fromAsync(store.query('sample', cutoff, Date.parse(end))), [sample])
-    assert.deepEqual(await Array.fromAsync(store.query('event', cutoff, cutoff)), [event, longEvent])
-    assert.equal(parseQueryTime('2026-12-13T16:15:00+08:00'), Date.parse('2026-12-13T08:15:00Z'))
-    assert.throws(() => parseQueryTime('2026-02-30 00:00:00'), /Invalid/)
+    const store = new LogStore(directory, 2)
+    const today = date(14)
+    await writeFile(join(directory, '2026-01-01.jsonl'), '{"legacy":true}\n')
+    const oldest = sample(date(12).toISOString())
+    const yesterday = sample(date(13).toISOString())
+    const current = sample(today.toISOString())
+    const yesterdayEvent = event(date(13, 11).toISOString(), date(13).toISOString())
+    await store.append('samples', [oldest, yesterday, current], today)
+    await store.append('events', [yesterdayEvent], today)
+    await store.append('status', [{
+      timestamp: yesterday.timestamp, event: 'sample_failure', detail: 'detail, with\nnewline',
+    }, { timestamp: current.timestamp, event: 'monitor_start', detail: 'pid=24' }], today)
+    const original = await read('samples/2026-12-13.csv')
+    assert.deepEqual(await Array.fromAsync(store.query('samples', -Infinity, Infinity)),
+      [oldest, yesterday, current])
+
+    await store.maintain(today)
+    assert.deepEqual(await readdir(join(directory, 'samples')), ['2026-12-13.csv.gz', '2026-12-14.csv'])
+    assert.deepEqual(await readdir(join(directory, 'events')), ['2026-12-13.csv.gz'])
+    assert.deepEqual(await readdir(join(directory, 'status')), ['2026-12-13.csv.gz', '2026-12-14.csv'])
+    assert.deepEqual(gunzipSync(await read('samples/2026-12-13.csv.gz')), original)
+    assert.equal((await read('2026-01-01.jsonl')).toString(), '{"legacy":true}\n')
+
+    const statusCsv = gunzipSync(await read('status/2026-12-13.csv.gz')).toString()
+    assert.match(statusCsv, /timestamp,event,intervalMs,wallIntervalMs,detail/)
+    assert.match(statusCsv, /"detail, with\nnewline"/)
+    assert.deepEqual(await Array.fromAsync(store.query('samples', -Infinity, Infinity)), [yesterday, current])
+    assert.deepEqual(await Array.fromAsync(store.query('events', -Infinity, Infinity)), [yesterdayEvent])
+    assert.equal((await read('samples/2026-12-14.csv')).toString().split('\r\n')[0],
+      'timestamp,intervalMs,pid,processName,downloadBytes,uploadBytes')
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('does not lose old data after a failed archive and recompresses a day with a late event', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'network-monitor-archive-'))
+  try {
+    const store = new LogStore(directory)
+    const today = date(14)
+    const earlier = event(date(13, 10).toISOString(), date(13, 11).toISOString())
+    const late = event(date(13, 11).toISOString(), date(13, 23).toISOString())
+    await store.append('events', [earlier], today)
+    const source = join(directory, 'events', '2026-12-13.csv')
+    const target = source + '.gz'
+    await mkdir(target)
+    await assert.rejects(store.maintain(today))
+    assert.match(await readFile(source, 'utf8'), /2026-/)
+    assert.deepEqual((await readdir(join(directory, 'events'))).sort(), ['2026-12-13.csv', '2026-12-13.csv.gz'])
+    await rm(target, { recursive: true })
+    await store.maintain(today)
+
+    await store.append('events', [late], today)
+    assert.deepEqual(await Array.fromAsync(store.query('events', -Infinity, Infinity)), [earlier, late])
+    await store.maintain(today)
+    assert.deepEqual(await readdir(join(directory, 'events')), ['2026-12-13.csv.gz'])
+    assert.deepEqual(await Array.fromAsync(store.query('events', -Infinity, Infinity)), [earlier, late])
+
+    // A crash after publishing gzip and before removing CSV leaves both variants.
+    await writeFile(source, gunzipSync(await readFile(target)))
+    assert.deepEqual(await Array.fromAsync(store.query('events', -Infinity, Infinity)), [earlier, late])
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('applies half-open boundaries, prorates summary bytes, and exports full overlapping rows', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'network-monitor-query-'))
+  try {
+    const start = date(14, 0).getTime()
+    const at = ms => new Date(start + ms).toISOString()
+    const rows = [
+      sample(at(0), 'before', 9_000),
+      sample(at(1_000), 'one', 1_000),
+      { ...sample(at(1_000), 'two', 0), pid: 25, uploadBytes: 3_000 },
+      { ...sample(at(2_000), 'one', 2_000), pid: 26 },
+      sample(at(3_000), 'after', 9_000),
+    ]
+    const store = new LogStore(directory)
+    await store.append('samples', rows, date(14))
+    await store.append('events', [event(at(-1_000), at(0)), event(at(-1_000), date(19).toISOString())], date(14))
+    const from = start + 500
+    const to = start + 1_500
+    const results = await summarize(store.query('samples', from, to), from, to, 'download')
+    assert.deepEqual(results, [
+      { processName: 'one', downloaded: 1_500, uploaded: 11, peakDownload: 2_000, peakUpload: 11 },
+      { processName: 'two', downloaded: 0, uploaded: 1_500, peakDownload: 0, peakUpload: 3_000 },
+    ])
+    const sorted = await summarize(store.query('samples', from, to), from, to, 'upload')
+    assert.equal(sorted[0].processName, 'two')
+    assert.match(summaryTable(results), /Peak download/)
+    assert.deepEqual(await Array.fromAsync(store.query('samples', start + 1_000, start + 2_000)), [rows[3]])
+    assert.deepEqual(await Array.fromAsync(store.query('samples', start, start)), [])
+    assert.equal((await Array.fromAsync(store.query('events', start, to))).length, 1)
+
+    const csv = await Array.fromAsync(exportRows(store, 'samples', from, to, 'csv'))
+    assert.equal(csv[0], csvRow(columns.samples))
+    assert.equal(csv.length, 4)
+    const json = (await Array.fromAsync(exportRows(store, 'samples', from, to, 'jsonl'))).map(JSON.parse)
+    assert.equal(json.length, 2)
+    assert.equal(json[0].processes.length, 2)
+    assert.equal(json[1].processes[0].downloadBytesPerSecond, 2_000)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('parses explicit and relative query windows', () => {
+  assert.equal(parseQueryTime('2026-12-14T16:15:00+08:00'), Date.parse('2026-12-14T08:15:00Z'))
+  assert.equal(parseQueryTime('2026-12-14T08:15:00.117000+00:00'), Date.parse('2026-12-14T08:15:00.117Z'))
+  assert.throws(() => parseQueryTime('2026-02-30 00:00:00'), /Invalid/)
+  assert.deepEqual(queryRange({ last: '5m' }, 600_000), [300_000, 600_000])
+  assert.deepEqual(queryRange({ last: '24h' }, 86_400_000), [0, 86_400_000])
+  assert.throws(() => queryRange({ last: '1h', to: '2026-12-14' }), /cannot be combined/)
+  assert.throws(() => queryRange({ last: '0m' }), /positive duration/)
 })

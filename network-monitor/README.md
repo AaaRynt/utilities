@@ -2,40 +2,61 @@
 
 A macOS terminal tool for live per-process network rates and local traffic history. It uses Node.js 26 and the system's `nettop` and `ps` commands. Tested on Apple Silicon with macOS 27.2.1. Run it manually from a terminal. It makes no network requests and needs no packages or elevated permissions.
 
-## Usage
-
-From the `network-monitor` directory:
+## Live monitoring
 
 ```sh
 node monitor.js
-node monitor.js --threshold 10
+node monitor.js --threshold 10 --retention-days 14
 node monitor.js --all --log-dir ./logs
-node monitor.js events
-node monitor.js history --from "2026-12-13 16:12:00" --to "2026-12-13 16:15:00"
+```
+
+The screen updates in place about once a second. Press `d` to sort by download, `u` to sort by upload, and `t` to sort by total rate. Press `a` to show or hide idle processes. Ctrl+C saves pending high-traffic events and restores the terminal. Rates use decimal units, with 1 MB/s equal to 1,000,000 B/s. A dash indicates an unavailable rate.
+
+Either direction exceeding the threshold opens a high-traffic event. The default is 5 MB/s. Consecutive high samples for a process form one event, including when the faster direction changes. The footer shows up to five recent events, including ongoing events and events from processes that exited during the current session.
+
+## Historical queries
+
+```sh
+node monitor.js summary --last 5m
+node monitor.js summary --last 1h --sort download
+node monitor.js summary --last 24h --sort upload
+node monitor.js summary --from "2026-12-14 16:12:00" --to "2026-12-14 16:15:00"
+node monitor.js history --last 1h --format csv > samples.csv
+node monitor.js events --from "2026-12-14 16:12:00" --to "2026-12-14 16:15:00"
 node monitor.js --help
 ```
 
-The live view updates in place about once a second and sorts by the sum of each process's download and upload rates. Press `d` to sort by download, `u` to sort by upload, and `t` to return to the default. Press `a` to show or hide idle processes. Press Ctrl+C to save pending records and restore the terminal. Rates use decimal units, with 1 MB/s equal to 1,000,000 B/s. A dash indicates an unavailable rate.
+`summary` groups by recorded process name across PIDs. It shows downloaded and uploaded totals plus the largest individual process sample rate observed in each direction. Sort by `total` (default), `download`, or `upload`. With no time bounds, queries read all available CSV data. Use `--log-dir` on both the monitor and query commands to select a different log directory.
 
-The threshold defaults to 5 MB/s. A process starts a high-traffic event when either direction exceeds the threshold. Consecutive high samples for that process form one event, including when the faster direction changes. The footer shows the five most recent events (or as many as fit), including ongoing events and events from processes that have exited during the current session.
+`history` and `events` still export JSONL by default. Use `--format csv` for flat rows with headers. JSONL history retains its grouped sample shape and computes the rate fields at export time. Both export commands return the complete original values for any overlapping record.
 
-`history` and `events` write matching JSONL records to stdout. Both accept inclusive `--from` and `--to` bounds. A time without an offset uses the local timezone. An ISO 8601 offset or `Z` specifies an exact instant. `history` matches the sample's end timestamp and `events` matches any overlap with the requested window.
+An explicit window includes its start and excludes its end. Use local time without an offset, or pass an ISO 8601 offset or `Z` for an exact instant. For history and summaries, a sample covers the interval ending at `timestamp` with duration `intervalMs`. For events, the window is `startTime` through `endTime`. Records that only touch a boundary are excluded. In summaries, a sample that straddles a boundary contributes bytes in proportion to the overlap. This estimates the transfer as uniform within that interval. Peak rates remain the full-sample averages for overlapping intervals, so the reported peak can include traffic outside the requested window.
 
 ## Log files
 
-The default location is `~/Library/Logs/network-monitor`. Use `--log-dir` on both the monitor and query commands to use another location. Monitors sharing a log directory can record duplicate activity. Files are named `YYYY-MM-DD.jsonl` using the local date of the sample or event end. The monitor prunes files older than the current calendar day plus the previous 29 days on startup and when the date changes.
+The default directory is `~/Library/Logs/network-monitor`. Each category uses `YYYY-MM-DD.csv` or `YYYY-MM-DD.csv.gz` under its own subdirectory. Filenames use the local date of the sample, event end, or status entry. The CSV fields use UTC ISO 8601 timestamps with milliseconds and UTF-8 text.
 
-Each line contains one record. Timestamps are UTC ISO 8601 strings with milliseconds.
+| Directory | CSV columns |
+| --- | --- |
+| `samples/` | `timestamp`, `intervalMs`, `pid`, `processName`, `downloadBytes`, `uploadBytes` |
+| `events/` | `startTime`, `endTime`, `pid`, `processName`, `sampleCount`, `thresholdBytesPerSecond`, `peakDownloadBytesPerSecond`, `peakUploadBytesPerSecond`, `downloadBytes`, `uploadBytes` |
+| `status/` | `timestamp`, `event`, `intervalMs`, `wallIntervalMs`, `detail` |
 
-- A `sample` record includes `type`, `timestamp`, `intervalMs`, and `processes`. Each process has `processName`, `pid`, `downloadBytes`, `uploadBytes`, `downloadBytesPerSecond`, and `uploadBytesPerSecond`. Only processes with measured activity appear in the file. The in-memory ring holds up to 60 complete samples, including idle processes and rows with unavailable rates.
-- An `event` record includes `type`, `processName`, `pid`, `startTime`, `endTime`, `sampleCount`, `thresholdBytesPerSecond`, `peakDownloadBytesPerSecond`, `peakUploadBytesPerSecond`, `downloadBytes`, and `uploadBytes`. The start and end bound the measured intervals. The byte totals cover both directions during those intervals. An event is written once it ends or on graceful shutdown.
+Samples contain one row per active process per valid interval. The monitor records `monitor_start`, `monitor_exit`, `sample_failure`, `interval_anomaly`, `baseline_reset`, and `maintenance_failure` in the status log. Timing fields are populated for interval anomalies. Use these records to distinguish known sampling gaps or downtime from quiet intervals. An abrupt termination can leave a session without an exit record. Events are written when they end or at graceful shutdown.
 
-## Measurement limits
+On launch and local date rollover, retained past days are compressed with gzip. The archive is read back for validation before publishing it and removing the source CSV. Old events that arrive after a day has been archived are added to that day and archived again. The retention window includes the current calendar day and the previous 29 days by default. Set `--retention-days` on the live command to change it. Historical queries are read-only and handle both file variants. Use a separate log directory per running monitor.
 
-- The local `man nettop` and process CSV were checked on macOS 27.2.1. The initial frame contains cumulative counters, even with `-d`. Later `-d` frames report deltas, but repeated CSV frames can buffer on a pipe. The monitor reads one cumulative process snapshot at a time using `nettop -n -P -x -L 1 -J bytes_in,bytes_out` and divides byte differences by the measured monotonic time between readings.
-- The monitor compares PID, process name, and the process start time from `ps`. Same-name PID reuse within the same start-time second can evade this check. A counter decrease, detected PID reuse, or an ambiguous first sighting establishes a new baseline for that process. A gap over 2.5 seconds or a jump in the wall clock establishes a new baseline for all processes and ends open events.
-- `nettop` sees TCP and UDP socket counters at the sampling instants. Very short-lived processes or sockets can fall between samples. Closed sockets can drop out of a process aggregate before their final bytes are observed. Logged rates are per-interval averages, and sample timestamps describe when the snapshot was received.
-- Loopback traffic can appear in both the client and the server. Proxies such as Clash Verge or `verge-mihomo` can attribute the same traffic to an application and a proxy process. The per-process figures cannot be summed to obtain physical network interface throughput.
-- A forced termination or power loss can leave an ongoing event unwritten. Samples are appended as they are collected.
+Existing top-level `YYYY-MM-DD.jsonl` files are kept in place. This version's queries read the new CSV directories. To read or export original JSONL data, use the previous version of the monitor or any JSONL reader. For manual migration, expand each old sample's `processes` array into one row per process using the six sample columns above, and copy the event fields in the stated order. Group by the same local dates and use CSV quoting for process names. Status records begin with the new version.
 
-Run the parser and sampling checks with `node --test monitor.test.js`.
+## Measurement and overhead
+
+- The sampler still uses one cumulative `nettop -n -P -x -L 1 -J bytes_in,bytes_out` snapshot per tick. On macOS 27.2.1, the initial `-d` frame still contains cumulative counters, and multiple frames can buffer on a pipe. The sampler divides byte differences by measured monotonic elapsed time.
+- One wide `ps` call fetches PID start times and executable paths for the PIDs returned by `nettop`. When `ps` supplies an absolute path, the monitor uses its basename as the display and log name. Otherwise it uses the `nettop` name. Paths stay in memory. The PID reuse check uses the original `nettop` name and the start time, which has one-second resolution. Same-name PID reuse within the same start-time second can evade detection.
+- A counter decrease, detected PID reuse, or ambiguous first sighting establishes a new process baseline. Gaps over 2.5 seconds or wall clock jumps establish a new baseline for all processes and end open events. A valid sample with no activity writes no sample rows.
+- Short-lived sockets can fall entirely between snapshots. Closed sockets can drop out of a process aggregate before their final bytes are observed. Loopback or proxies such as Clash Verge and `verge-mihomo` can attribute the same traffic to multiple processes. The process totals cannot be summed to obtain physical network interface throughput.
+
+A 35-second PTY run with ordinary background traffic was measured for each version on one Apple Silicon Mac. The Node process used about 0.65% of one core in both runs, with peak RSS of 75.4 MiB before and 76.2 MiB after. The timed command tree used 1.98 CPU seconds before and 1.79 after. The old run wrote 22.5 KB of JSONL. The new run wrote 9.9 KB of uncompressed CSV including status records. Traffic differed between runs, so exact disk growth depends on active processes.
+
+In short isolated command runs, median wall time was 11.7 ms for `nettop`, 14.0 ms for the old start-time-only `ps`, and 21.1 ms for the new targeted path lookup. The lookup supplied absolute paths for 42 of 45 network PIDs in the test. The sampler kept its existing cadence and child-process count.
+
+Run the tests with `node --test monitor.test.js`.
